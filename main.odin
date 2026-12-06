@@ -1,12 +1,15 @@
-/* step 2.
- * Adding a pinhole camera. */
+/* step 3.
+ * We are rewriting the function in step 2 so that we can specify
+ * triangles in 3D space. Then we add a z-buffer to the rasterizer,
+ * so that overlapping triangles are drawn appropriately. */
 
 package main
 
 import "core:os"
 import "core:fmt"
+import "core:math"
 
-/* Global constants */
+/* ---------- GLOBAL CONSTANTS ------------ */
 WIDTH  :: 320
 HEIGHT :: 240
 
@@ -25,6 +28,16 @@ Camera :: struct {
 	w, h: int,
 	m: [16]f32,
 	f, cx, cy: f32,
+}
+
+/* This is the data structure for triangle vertices.
+ * It's a point in 3D space, so it's specified by the three coordinates.
+ * We are going to use:
+ * - screen: the position on the screen,
+ * - z: the distance from the screen. */
+Vertex :: struct {
+	screen: [2]f32,
+	z:      f32,
 }
 
 
@@ -55,19 +68,22 @@ write_ppm :: proc(path: string, img: []f32, w, h: int) -> bool {
 }
 
 /* ------- RASTERIZATION AND SHADING  -------- */
-/* draw_triangle takes the three vertices of a triangle (as floats)
+/* draw_triangle takes the three vertices of a triangle
  * and computes the barycentric weights of each pixel.
- * These weights are then used as colors for that pixel. */
-draw_triangle :: proc(img: []f32, w, h: int, v0, v1, v2: [2]f32) {
+ * The triangle is drawn as specified by color.
+ * Each pixel is drawn only if the distance is
+ * shorter than the depth of the currently drawn pixel */
+draw_triangle :: proc(img: []f32, w, h: int, v0, v1, v2: Vertex, color: [3]f32, depth: []f32) {
 
-	area := (v1.x - v0.x) * (v2.y - v0.y) - (v2.x - v0.x) * (v1.y - v0.y)
+	s0, s1, s2 := v0.screen, v1.screen, v2.screen
+	area := (s1.x - s0.x) * (s2.y - s0.y) - (s2.x - s0.x) * (s1.y - s0.y)
 	if area == 0 do return
 
 	/* bounding box */
-	min_x := max(int(min(v0.x, v1.x, v2.x)), 0)
-	min_y := max(int(min(v0.y, v1.y, v2.y)), 0)
-	max_x := min(int(max(v0.x, v1.x, v2.x)), w-1)
-	max_y := min(int(max(v0.y, v1.y, v2.y)), h-1)
+	min_x := max(int(min(s0.x, s1.x, s2.x)), 0)
+	min_y := max(int(min(s0.y, s1.y, s2.y)), 0)
+	max_x := min(int(max(s0.x, s1.x, s2.x)), w-1)
+	max_y := min(int(max(s0.y, s1.y, s2.y)), h-1)
 
 	for y in min_y..=max_y {
 		for x in min_x..=max_x {
@@ -76,23 +92,27 @@ draw_triangle :: proc(img: []f32, w, h: int, v0, v1, v2: [2]f32) {
 			py := f32(y) + 0.5
 			/* b0, b1, b2 are the weights.
 			 * We are going to use them for setting the shade */
-			b0 := ((v1.x-px)*(v2.y-py) - (v2.x-px)*(v1.y-py)) / area
-			b1 := ((v2.x-px)*(v0.y-py) - (v0.x-px)*(v2.y-py)) / area
+			b0 := ((s1.x-px)*(s2.y-py) - (s2.x-px)*(s1.y-py)) / area
+			b1 := ((s2.x-px)*(s0.y-py) - (s0.x-px)*(s2.y-py)) / area
 			b2 := 1 - b1 - b0
 			if b0 < 0 || b1 < 0 || b2 < 0 do continue
 
-			i := (y*w + x)*3
-			img[i+0] = b0
-			img[i+1] = b1
-			img[i+2] = b2
+			j := y*w + x
+			i := j*3
+			z := 1 / (b0/v0.z + b1/v1.z + b2/v2.z)
+			if z < depth[j] {
+				img[i+0] = color[0]
+				img[i+1] = color[1]
+				img[i+2] = color[2]
+				depth[j] = z
+			}
 		}
 	}
 }
 
 /* -------- PROJECTION ON CAMERA ---------- */
 /* project maps a world point p into the camera image.
- * screen is the position (in pixels) on the camera image.
- * z is the distance of p along the viewing axis.
+ * project returns a Vertex.
  *
  * The code below is much more understandable with math notation.
  * In order to project, we need to move the point to the camera position,
@@ -120,7 +140,7 @@ draw_triangle :: proc(img: []f32, w, h: int, v0, v1, v2: [2]f32) {
  *
  * So the y position on the screen with respect to the center of the image
  * is q.y * f / z, and the same holds for the x axis. */
-project :: proc(c: ^Camera, p: [3]f32) -> (screen: [2]f32, z: f32) {
+project :: proc(c: ^Camera, p: [3]f32) -> Vertex {
 	m := &c.m
 	/* d is the position of the point with respect to the camera */
 	d := p - [3]f32{m[3], m[7], m[11]}
@@ -130,12 +150,12 @@ project :: proc(c: ^Camera, p: [3]f32) -> (screen: [2]f32, z: f32) {
 	qz := m[2]*d.x + m[6]*d.y + m[10]*d.z
 
 	/* the camera follows the Blender convention and looks along -Z */
-	z = -qz
-	screen.x = c.cx + c.f*qx/z
-	/* screen.y grows downward while the camera y grows upward,
+	z := -qz
+	sx := c.cx + c.f*qx/z
+	/* we are counting y as growing downward from the top,
 	 * hence the minus sign */
-	screen.y = c.cy - c.f*qy/z
-	return
+	sy := c.cy - c.f*qy/z
+	return {screen = {sx, sy}, z = z}
 }
 
 
@@ -145,6 +165,10 @@ main :: proc() {
 
 	img := make([]f32, WIDTH * HEIGHT * 3)
 	defer delete(img)
+
+	depth := make([]f32, WIDTH * HEIGHT)
+	defer delete(depth)
+	for i in 0..<len(depth) do depth[i] = math.INF_F32
 
 	/* background color, let's just use a dark gray */
 	for i in 0..<len(img) do img[i] = 0.1
@@ -165,15 +189,24 @@ main :: proc() {
 		cx = WIDTH/2, cy = HEIGHT/2,
 	}
 
-	triangle := [3][3]f32{{-2, 0, 0}, {2, 0, 0.5}, {0, 0, 3}}
+	/* triangles */
+	tri_a := [3][3]f32{{-2, 0, 0}, {2, 0, 0.5}, {0, 0, 3}}
+	tri_b := [3][3]f32{{-2.5, -1.5, 1}, {2.5, 1.5, 1}, {0, -1, 2.8}}
 
-	s0, _ := project(&cam, triangle[0])
-	s1, _ := project(&cam, triangle[1])
-	s2, _ := project(&cam, triangle[2])
+	va0 := project(&cam, tri_a[0])
+	va1 := project(&cam, tri_a[1])
+	va2 := project(&cam, tri_a[2])
+
+	vb0 := project(&cam, tri_b[0])
+	vb1 := project(&cam, tri_b[1])
+	vb2 := project(&cam, tri_b[2])
 
 	/* color a triangle */
-	draw_triangle(img, WIDTH, HEIGHT, s0, s1, s2)
+	red  := [3]f32{0.8, 0.2, 0.2}
+	blue := [3]f32{0.2, 0.4, 0.9}
+	draw_triangle(img, WIDTH, HEIGHT, va0, va1, va2, red, depth)
+	draw_triangle(img, WIDTH, HEIGHT, vb0, vb1, vb2, blue, depth)
 
-	if !write_ppm("triangle.ppm", img, WIDTH, HEIGHT) do os.exit(1)
+	if !write_ppm("triangles.ppm", img, WIDTH, HEIGHT) do os.exit(1)
 }
 
