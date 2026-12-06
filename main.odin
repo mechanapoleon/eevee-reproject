@@ -1,7 +1,7 @@
-/* step 3.
- * We are rewriting the function in step 2 so that we can specify
- * triangles in 3D space. Then we add a z-buffer to the rasterizer,
- * so that overlapping triangles are drawn appropriately. */
+/* step 4.
+ * We are fixing an issue with step 3, which can arise when an object is too near
+ * or behind the camera. We introduce the clipping function and test it on a "floor" 
+ * object that we want to see in the camera. */
 
 package main
 
@@ -12,7 +12,7 @@ import "core:math"
 /* ---------- GLOBAL CONSTANTS ------------ */
 WIDTH  :: 320
 HEIGHT :: 240
-
+NEAR   :: 0.03 // minimum distance from the camera
 
 /* -------------- DATA STRUCTURES --------- */
 /* For the pinhole camera, we will be using the same fields
@@ -111,8 +111,19 @@ draw_triangle :: proc(img: []f32, w, h: int, v0, v1, v2: Vertex, color: [3]f32, 
 }
 
 /* -------- PROJECTION ON CAMERA ---------- */
-/* project maps a world point p into the camera image.
- * project returns a Vertex.
+/* to_camera maps a world point p into the camera space. Its axes,
+ * seen from behind the camera (the Blender convention):
+ *
+ *            +y  (towards the top of the image)
+ *             ^
+ *             |
+ *             |
+ *   ----------o---------->  +x  (towards the right of the image)
+ *            /
+ *           /
+ *         +z  (backwards, behind the camera)
+ *
+ * The camera looks along -z, into the image.
  *
  * The code below is much more understandable with math notation.
  * In order to project, we need to move the point to the camera position,
@@ -121,7 +132,22 @@ draw_triangle :: proc(img: []f32, w, h: int, v0, v1, v2: Vertex, color: [3]f32, 
  * where:
  * - d = p - t, is the position of the point with respect to the camera
  * - R^T is the transpose of the rotation matrix R, which is the upper left
- *   3x3 block in the 4x4 representation of the camera matrix m.
+ *   3x3 block in the 4x4 representation of the camera matrix m. */
+to_camera :: proc(c: ^Camera, p: [3]f32) -> [3]f32 {
+	m := &c.m
+	/* d is the position of the point with respect to the camera */
+	d := p - [3]f32{m[3], m[7], m[11]}
+
+	return {
+		m[0]*d.x + m[4]*d.y + m[8]*d.z,
+		m[1]*d.x + m[5]*d.y + m[9]*d.z,
+		m[2]*d.x + m[6]*d.y + m[10]*d.z,
+	}
+}
+
+/* to_screen maps a point q in camera space to a Vertex.
+ * - screen is the position on the image in pixels
+ * - z is the distance along the viewing axis
  *
  * Side view of the camera (the same holds for x, seen from above):
  *
@@ -140,26 +166,61 @@ draw_triangle :: proc(img: []f32, w, h: int, v0, v1, v2: Vertex, color: [3]f32, 
  *
  * So the y position on the screen with respect to the center of the image
  * is q.y * f / z, and the same holds for the x axis. */
-project :: proc(c: ^Camera, p: [3]f32) -> Vertex {
-	m := &c.m
-	/* d is the position of the point with respect to the camera */
-	d := p - [3]f32{m[3], m[7], m[11]}
-
-	qx := m[0]*d.x + m[4]*d.y + m[8]*d.z
-	qy := m[1]*d.x + m[5]*d.y + m[9]*d.z
-	qz := m[2]*d.x + m[6]*d.y + m[10]*d.z
-
+to_screen :: proc(c: ^Camera, q: [3]f32) -> Vertex {
 	/* the camera follows the Blender convention and looks along -Z */
-	z := -qz
-	sx := c.cx + c.f*qx/z
+	z := -q.z
+	sx := c.cx + c.f*q.x/z
 	/* we are counting y as growing downward from the top,
 	 * hence the minus sign */
-	sy := c.cy - c.f*qy/z
+	sy := c.cy - c.f*q.y/z
 	return {screen = {sx, sy}, z = z}
 }
 
+/* ------------------ CLIP --------------- */
+/* clip discards the part of the triangle that is at less
+ * than the distance NEAR from the plane of the camera.
+ * The reason we need clip is that to_screen() divides by the distance z.
+ * If z < 0, we would have a mirrored version. And if z approaches 0, it gets
+ * to infinity. So in order to avoid these issues, we cut the triangles, keeping
+ * only the part at least NEAR from the plane.
+ *
+ * The algorithm is the Sutherland-Hodgman polygon clipping, on a single plane.
+ * We walk along the three edges of the triangle. When moving from
+ * vertex A to vertex B, we do the following:
+ * - if A is in front of the plane, we keep it
+ * - if we cross the orthogonal plane at distance NEAR, we add a crossing point.
+ * We have three cases:
+ * - all vertices behind: it can be discarded
+ * - two vertices behind: just a smaller triangle made of the two crossing
+ *   points and the remaining vertex
+ * - one vertex behind: we have two vertices and two crossing points,
+ *   that we can split in two triangles.
+ *
+ * clip takes as an argument the three vertices of the triangle,
+ * in camera space,
+ * and returns the output out and the number of vertices n,
+ * the latter being either 0, 3 or 4. */
+clip :: proc(q: [3][3]f32) -> (out: [4][3]f32, n: int) {
+	for i in 0..<3 {
+		a := q[i]
+		b := q[(i+1) % 3]
+		da := -a.z - NEAR
+		db := -b.z - NEAR
 
-/* ---------------- MAIN ------------ */
+		if da >= 0 {
+			out[n] = a
+			n += 1
+		}
+		if (da >= 0) != (db >= 0) {
+			s := da / (da - db)
+			out[n] = a + s*(b - a)
+			n += 1
+		}
+	}
+	return
+}
+
+/* ------------------- MAIN -------------- */
 
 main :: proc() {
 
@@ -189,24 +250,28 @@ main :: proc() {
 		cx = WIDTH/2, cy = HEIGHT/2,
 	}
 
-	/* triangles */
-	tri_a := [3][3]f32{{-2, 0, 0}, {2, 0, 0.5}, {0, 0, 3}}
-	tri_b := [3][3]f32{{-2.5, -1.5, 1}, {2.5, 1.5, 1}, {0, -1, 2.8}}
+	/* colors */
+	red   := [3]f32{0.8, 0.2, 0.2}
+	blue  := [3]f32{0.2, 0.4, 0.9}
+	green := [3]f32{0.3, 0.6, 0.3}
 
-	va0 := project(&cam, tri_a[0])
-	va1 := project(&cam, tri_a[1])
-	va2 := project(&cam, tri_a[2])
+	/* floor, starting from behind the camera */
+	floor := [4][3]f32{{-4, -8, 0}, {4, -8, 0}, {4, 12, 0}, {-4, 12, 0}}
+	tris := [2][3]int{{0, 1, 2}, {0, 2, 3}}
 
-	vb0 := project(&cam, tri_b[0])
-	vb1 := project(&cam, tri_b[1])
-	vb2 := project(&cam, tri_b[2])
+	for t in tris {
+		q := [3][3]f32{
+			to_camera(&cam, floor[t[0]]),
+			to_camera(&cam, floor[t[1]]),
+			to_camera(&cam, floor[t[2]]),
+		}
+		out, n := clip(q)
+		for k in 1..<n-1 {
+			draw_triangle(img, WIDTH, HEIGHT, to_screen(&cam, out[0]),
+				to_screen(&cam, out[k]), to_screen(&cam, out[k+1]), green, depth)
+		}
+	}
 
-	/* color a triangle */
-	red  := [3]f32{0.8, 0.2, 0.2}
-	blue := [3]f32{0.2, 0.4, 0.9}
-	draw_triangle(img, WIDTH, HEIGHT, va0, va1, va2, red, depth)
-	draw_triangle(img, WIDTH, HEIGHT, vb0, vb1, vb2, blue, depth)
-
-	if !write_ppm("triangles.ppm", img, WIDTH, HEIGHT) do os.exit(1)
+	if !write_ppm("floor.ppm", img, WIDTH, HEIGHT) do os.exit(1)
 }
 
