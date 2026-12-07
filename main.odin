@@ -1,27 +1,34 @@
-/* step 5.
- * From step 4, we add a new datum (position in the world) for the vertex,
- * which we will use to get the color of the pixel in future steps.
- * As an example we added a shader that depends on the position. */
-
+/* step 6.
+ * We move from handwritten camera and geometry to reading them from blender. 
+ * The files we are reading are:
+ * - camera.bin: the camera we render from
+ * - geometry.bin: the scene as a flat list of triangles
+ * - probe_0.bin, a probe: what Blender saw from its camera,
+ *   split into render passes. Not used yet. 
+ *
+ * The three files are in the eevee-reproject FOLDER, where FOLDER
+ * holds the three files. 
+ * The output is still the checkerboard, now on the dining room. */
+ 
 package main
 
 import "core:os"
 import "core:fmt"
 import "core:math"
+import "core:slice"
 
 /* ---------- GLOBAL CONSTANTS ------------ */
-WIDTH  :: 320
-HEIGHT :: 240
 NEAR   :: 0.03 // minimum distance from the camera
 
 /* -------------- DATA STRUCTURES --------- */
-/* For the pinhole camera, we will be using the same fields
- * that Blender gives us and the same layout as the camera files
- * we will read later.
+/* Camera is the data structure where we keep the
+ * data from "camera.bin", following the same order
+ * and structure.
  * m is more easily seen as a 4x4 matrix, which we write as a
- * 16 dimensional array, m[r * 4 + c].
- * This is a block matrix, with the 3x3 representing the rotation,
- * and the last column (m[3], m[7] and m[11]) is the camera location.
+ * 16 elements array, m[r * 4 + c].
+ * This is a block matrix: the 3x3 upper left block
+ * is the rotation, and the last column
+ * (m[3], m[7] and m[11]) is the camera location.
  * f is the focal length in pixels.
  * (cx, cy) is the image center. */
 Camera :: struct {
@@ -30,13 +37,38 @@ Camera :: struct {
 	f, cx, cy: f32,
 }
 
+/* A probe is what Blender sees from one point of view.
+ * It is not a single finished image, but a collection of them,
+ * so that we can reuse its light from other cameras.
+ * Probe keeps the camera it was rendered from and the planes:
+ * planes[p] are slices into data (see load_probe). */
+Probe :: struct {
+	cam:    Camera,
+	data:   []f32,
+	planes: [Plane][]f32,
+}
+
+/* Plane names the planes of a probe.
+ * Each one is an EEVEE render pass, i.e. a
+ * w * h image with three f32 per pixel.
+ * They are listed in the same order they are stored in probe_K.bin.
+ * The order is the file format: reordering these names
+ * reads the wrong plane without any error. */
+Plane :: enum {
+	Position,
+	Diffuse_Light,
+	Diffuse_Color,
+	Specular_Light,
+	Specular_Color,
+	Emission,
+	Volume,
+}
+
 /* This is the data structure for triangle vertices.
  * It's a point in 3D space, so it's specified by three coordinates.
  * We are also adding another information: the position in the world.
- * This will be very useful, because it would allow us to avoid recomputing
- * the light. More to that later.
  *
- * We are going to use:
+ * This is made of:
  * - screen: the position on the screen,
  * - z: the distance from the camera.
  * - world: is the position in the "world" of the vertex.
@@ -53,11 +85,11 @@ Vertex :: struct {
 
 
 /* ------------ UTILITIES --------------- */
-/* write_ppm saves a float RGB image as a binary PPM (P6). This means:
+/* save_ppm saves a float RGB image as a binary PPM (P6). This means:
  * - a small text header;
  * - one byte per channel, rows from the top.
  * Values are clamped between 0 and 1, so that they are within the RGB limit.*/
-write_ppm :: proc(path: string, img: []f32, w, h: int) -> bool {
+save_ppm :: proc(path: string, img: []f32, w, h: int) -> bool {
 	header := fmt.aprintf("P6\n%d %d\n255\n", w, h)
 	defer delete(header)
 
@@ -78,13 +110,134 @@ write_ppm :: proc(path: string, img: []f32, w, h: int) -> bool {
 	return true
 }
 
+/* parse_camera turns the 84 bytes of a camera into a Camera.
+ * This is the expected layout, all little endian:
+ *   offset  size        content
+ *   0       4  (u32)    w
+ *   4       4  (u32)    h
+ *   8       64 (16 f32) m, row by row
+ *   72      4  (f32)    f
+ *   76      4  (f32)    cx
+ *   80      4  (f32)    cy */
+parse_camera :: proc(data: []u8) -> (cam: Camera) {
+	assert(len(data) == 84)
+
+	ints := slice.reinterpret([]u32, data[0:8]) // width and height
+	floats := slice.reinterpret([]f32, data[8:84]) // 16 for m, then f, cx, cy
+
+	cam.w = int(ints[0])
+	cam.h = int(ints[1])
+	copy(cam.m[:], floats[0:16])
+	cam.f = floats[16]
+	cam.cx = floats[17]
+	cam.cy = floats[18]
+	return
+}
+
+/* load_camera loads camera.bin, which is the 84 bytes of a camera
+ * exported from Blender */
+load_camera :: proc(path: string) -> (cam: Camera, ok: bool) {
+	data, err := os.read_entire_file(path, context.allocator)
+	if err != nil {
+		fmt.eprintln("can't read", path, ":", err)
+		return
+	}
+	defer delete(data)
+
+	if len(data) != 84 {
+		fmt.eprintln(path, "is", len(data), "bytes, expected 84")
+		return
+	}
+	return parse_camera(data), true
+}
+
+/* load_geometry loads the scene geometry exported from Blender.
+ * It is a flat list of triangles, already in world coordinates:
+ * meters, Z up.
+ *
+ * The file format, all little endian:
+ *
+ *   offset  size       content
+ *   0       4          "ERPG", Eevee ReProject Geometry
+ *   4       4 (u32)    n, the number of triangles
+ *   8       n * 36     the triangles, each made of three vertices of three f32 */
+load_geometry :: proc(path: string) -> (tris: [][3][3]f32, ok: bool) {
+	data, err := os.read_entire_file(path, context.allocator)
+	if err != nil {
+		fmt.eprintln("can't read", path, ":", err)
+		return
+	}
+	defer delete(data)
+
+	if len(data) < 8 || string(data[0:4]) != "ERPG" {
+		fmt.eprintln(path, "is not a geometry file")
+		return
+	}
+
+	n := int(slice.reinterpret([]u32, data[4:8])[0])
+	if len(data) != 8 + n * 36 {
+		fmt.eprintln(path, "is", len(data), "bytes, expected", 8 + n*36)
+		return
+	}
+
+	src := slice.reinterpret([][3][3]f32, data[8:])
+	tris = make([][3][3]f32, len(src))
+	copy(tris, src)
+	ok = true
+	return
+}
+
+/* load_probe loads a probe rendered by Blender:
+ * the camera it was rendered from, and seven images of the same size, the planes.
+ *
+ * The file format, all little endian:
+ *   offset  size         content
+ *   0       4            "ERPP", Eevee ReProject Probe
+ *   4       84           the camera (see parse_camera)
+ *   88      7 * w*h*3*4  the planes, each w*h*3 f32, rows from the top:
+ *                        position, diffuse light, diffuse color,
+ *                        specular light, specular color,
+ *                        emission + environment, volume
+ *
+ * On success the planes are copied in probe.data, which the caller owns
+ * and must delete(): probe.planes[k] are just views into it. */
+load_probe :: proc(path: string) -> (probe: Probe, ok: bool) {
+	data, err := os.read_entire_file(path, context.allocator)
+	if err != nil {
+		fmt.eprintln("can't read", path, ":", err)
+		return
+	}
+	defer delete(data)
+
+	if len(data) < 88 || string(data[0:4]) != "ERPP" {
+		fmt.eprintln(path, "is not a probe file")
+		return
+	}
+
+	probe.cam = parse_camera(data[4:88])
+	plane_len := probe.cam.w * probe.cam.h * 3
+	if len(data) != 88 + len(Plane)*plane_len*4 {
+		fmt.eprintln(path, "is", len(data), "bytes, expected", 88 + len(Plane)*plane_len*4)
+		return
+	}
+
+	probe.data = make([]f32, len(Plane)*plane_len)
+	copy(probe.data, slice.reinterpret([]f32, data[88:]))
+	for p in Plane {
+		k := int(p)
+		probe.planes[p] = probe.data[k*plane_len : (k+1)*plane_len]
+	}
+	ok = true
+	return
+}
+
 /* ------------- RASTERIZER  ------------- */
 /* rasterize_triangle takes the three vertices of a triangle
  * and computes the barycentric weights of each pixel it covers.
  * If the triangle is the nearest thing so far in that pixel,
  * it writes the distance in depth and the position in the world,
  * both interpolated */
-rasterize_triangle :: proc(position: []f32, w, h: int, v0, v1, v2: Vertex, depth: []f32) {
+rasterize_triangle :: proc(world: []f32, w, h: int, v0, v1, v2: Vertex, depth: []f32) {
 
 	s0, s1, s2 := v0.screen, v1.screen, v2.screen
 	area := (s1.x - s0.x) * (s2.y - s0.y) - (s2.x - s0.x) * (s1.y - s0.y)
@@ -114,9 +267,9 @@ rasterize_triangle :: proc(position: []f32, w, h: int, v0, v1, v2: Vertex, depth
 			z := 1 / (b0/v0.z + b1/v1.z + b2/v2.z)
 			if z < depth[j] {
 				p := (b0*v0.world/v0.z + b1*v1.world/v1.z + b2*v2.world/v2.z) * z
-				position[i+0] = p.x
-				position[i+1] = p.y
-				position[i+2] = p.z
+				world[i+0] = p.x
+				world[i+1] = p.y
+				world[i+2] = p.z
 				depth[j] = z
 			}
 		}
@@ -126,13 +279,13 @@ rasterize_triangle :: proc(position: []f32, w, h: int, v0, v1, v2: Vertex, depth
 /* ------------ SHADER ------------------- */
 /* shade_checker will color a checkerboard on the floor plane.
  * It uses the pixel world position to color it. */
-shade_checker :: proc(img, position, depth: []f32) {
+shade_checker :: proc(img, world, depth: []f32) {
 	for j in 0..<len(depth) {
 		/* nothing was drawn here, so we keep the background */
 		if depth[j] == math.INF_F32 do continue
 
-		x := int(math.floor(position[j*3+0]))
-		y := int(math.floor(position[j*3+1]))
+		x := int(math.floor(world[j*3+0]))
+		y := int(math.floor(world[j*3+1]))
 
 		c: f32 = (x + y) % 2 == 0 ? 0.9 : 0.25
 		img[j*3+0] = c
@@ -262,57 +415,57 @@ clip :: proc(q, p: [3][3]f32) -> (out_q, out_p: [4][3]f32, n: int) {
 
 main :: proc() {
 
-	img := make([]f32, WIDTH * HEIGHT * 3)
+	if len(os.args) < 2 {
+		fmt.eprintln("usage: eevee-reproject FOLDER")
+		os.exit(1)
+	}
+	dir := os.args[1]
+
+	cam, ok_camera := load_camera(fmt.tprintf("%s/camera.bin", dir))
+	if !ok_camera do os.exit(1)
+
+	tris, ok_geometry := load_geometry(fmt.tprintf("%s/geometry.bin", dir))
+	if !ok_geometry do os.exit(1)
+	defer delete(tris)
+
+	probe, ok_probe := load_probe(fmt.tprintf("%s/probe_0.bin", dir))
+	if !ok_probe do os.exit(1)
+	defer delete(probe.data)
+
+	fmt.println("probe:", probe.cam.w, "x", probe.cam.h)
+
+	w, h := cam.w, cam.h
+
+	img := make([]f32, w * h * 3)
 	defer delete(img)
 
-	depth := make([]f32, WIDTH * HEIGHT)
+	depth := make([]f32, w * h)
 	defer delete(depth)
 
-	position := make([]f32, WIDTH * HEIGHT * 3)
-	defer delete(position)
+	world := make([]f32, w * h * 3)
+	defer delete(world)
 
 	for i in 0..<len(depth) do depth[i] = math.INF_F32
 
 	/* background color, let's just use a dark gray */
 	for i in 0..<len(img) do img[i] = 0.1
 
-	/* camera standing 5m south of the origin,
-	 * at eye height, looking north. */
-	cam := Camera{
-		w = WIDTH, h = HEIGHT,
-		m = {
-			1,  0,  0,   0,
-			0,  0, -1,  -5,
-			0,  1,  0, 1.5,
-			0,  0,  0,   1,
-		},
-		/* lens 18 mm on a 36 mm sensor, 320 px wide: f = 18/36*320 = 160
-		 * so 90 degrees horizontal field of view */
-		f = 160,
-		cx = WIDTH/2, cy = HEIGHT/2,
-	}
-
-	/* floor, starting from behind the camera */
-	floor := [4][3]f32{{-4, -8, 0}, {4, -8, 0}, {4, 12, 0}, {-4, 12, 0}}
-	tris := [2][3]int{{0, 1, 2}, {0, 2, 3}}
-
 	for t in tris {
 		q := [3][3]f32{
-			to_camera(&cam, floor[t[0]]),
-			to_camera(&cam, floor[t[1]]),
-			to_camera(&cam, floor[t[2]]),
+			to_camera(&cam, t[0]),
+			to_camera(&cam, t[1]),
+			to_camera(&cam, t[2]),
 		}
-		p := [3][3]f32{floor[t[0]], floor[t[1]], floor[t[2]]}
-		out_q, out_p, n := clip(q, p)
+		out_q, out_p, n := clip(q, t)
 		for k in 1..<n-1 {
-			rasterize_triangle(position, WIDTH, HEIGHT,
+			rasterize_triangle(world, w, h,
 				to_screen(&cam, out_q[0], out_p[0]),
 				to_screen(&cam, out_q[k], out_p[k]),
 				to_screen(&cam, out_q[k+1], out_p[k+1]),
 				depth)
 		}
 	}
-	shade_checker(img, position, depth)
-	if !write_ppm("floor.ppm", img, WIDTH, HEIGHT) do os.exit(1)
+	shade_checker(img, world, depth)
+	if !save_ppm("dining_room.ppm", img, w, h) do os.exit(1)
 }
 

@@ -1,2 +1,4 @@
 *.ppm
-eeve-reproject
+eevee-reproject
+data/
+*.swp
