@@ -1,7 +1,7 @@
-/* step 4.
- * We are fixing an issue with step 3, which can arise when an object is too near
- * or behind the camera. We introduce the clipping function and test it on a "floor" 
- * object that we want to see in the camera. */
+/* step 5.
+ * From step 4, we add a new datum (position in the world) for the vertex,
+ * which we will use to get the color of the pixel in future steps.
+ * As an example we added a shader that depends on the position. */
 
 package main
 
@@ -31,13 +31,24 @@ Camera :: struct {
 }
 
 /* This is the data structure for triangle vertices.
- * It's a point in 3D space, so it's specified by the three coordinates.
+ * It's a point in 3D space, so it's specified by three coordinates.
+ * We are also adding another information: the position in the world.
+ * This will be very useful, because it would allow us to avoid recomputing
+ * the light. More to that later.
+ *
  * We are going to use:
  * - screen: the position on the screen,
- * - z: the distance from the screen. */
+ * - z: the distance from the camera.
+ * - world: is the position in the "world" of the vertex.
+ *
+ * POSSIBLE OPTIMIZATION: instead of storing the whole world position,
+ * we could just store a single depth coordinate and use
+ * the inverse projection to get the other coordinates.
+ * This will decrease the use of memory at the cost of more operations.*/
 Vertex :: struct {
 	screen: [2]f32,
 	z:      f32,
+	world:  [3]f32,
 }
 
 
@@ -67,13 +78,13 @@ write_ppm :: proc(path: string, img: []f32, w, h: int) -> bool {
 	return true
 }
 
-/* ------- RASTERIZATION AND SHADING  -------- */
-/* draw_triangle takes the three vertices of a triangle
- * and computes the barycentric weights of each pixel.
- * The triangle is drawn as specified by color.
- * Each pixel is drawn only if the distance is
- * shorter than the depth of the currently drawn pixel */
-draw_triangle :: proc(img: []f32, w, h: int, v0, v1, v2: Vertex, color: [3]f32, depth: []f32) {
+/* ------------- RASTERIZER  ------------- */
+/* rasterize_triangle takes the three vertices of a triangle
+ * and computes the barycentric weights of each pixel it covers.
+ * If the triangle is the nearest thing so far in that pixel,
+ * it writes the distance in depth and the position in the world,
+ * both interpolated */
+rasterize_triangle :: proc(position: []f32, w, h: int, v0, v1, v2: Vertex, depth: []f32) {
 
 	s0, s1, s2 := v0.screen, v1.screen, v2.screen
 	area := (s1.x - s0.x) * (s2.y - s0.y) - (s2.x - s0.x) * (s1.y - s0.y)
@@ -91,7 +102,8 @@ draw_triangle :: proc(img: []f32, w, h: int, v0, v1, v2: Vertex, color: [3]f32, 
 			px := f32(x) + 0.5
 			py := f32(y) + 0.5
 			/* b0, b1, b2 are the weights.
-			 * We are going to use them for setting the shade */
+			 * We use them to interpolate the distance and
+			 * the position in the world. */
 			b0 := ((s1.x-px)*(s2.y-py) - (s2.x-px)*(s1.y-py)) / area
 			b1 := ((s2.x-px)*(s0.y-py) - (s0.x-px)*(s2.y-py)) / area
 			b2 := 1 - b1 - b0
@@ -101,14 +113,35 @@ draw_triangle :: proc(img: []f32, w, h: int, v0, v1, v2: Vertex, color: [3]f32, 
 			i := j*3
 			z := 1 / (b0/v0.z + b1/v1.z + b2/v2.z)
 			if z < depth[j] {
-				img[i+0] = color[0]
-				img[i+1] = color[1]
-				img[i+2] = color[2]
+				p := (b0*v0.world/v0.z + b1*v1.world/v1.z + b2*v2.world/v2.z) * z
+				position[i+0] = p.x
+				position[i+1] = p.y
+				position[i+2] = p.z
 				depth[j] = z
 			}
 		}
 	}
 }
+
+/* ------------ SHADER ------------------- */
+/* shade_checker will color a checkerboard on the floor plane.
+ * It uses the pixel world position to color it. */
+shade_checker :: proc(img, position, depth: []f32) {
+	for j in 0..<len(depth) {
+		/* nothing was drawn here, so we keep the background */
+		if depth[j] == math.INF_F32 do continue
+
+		x := int(math.floor(position[j*3+0]))
+		y := int(math.floor(position[j*3+1]))
+
+		c: f32 = (x + y) % 2 == 0 ? 0.9 : 0.25
+		img[j*3+0] = c
+		img[j*3+1] = c
+		img[j*3+2] = c
+	}
+}
+
+
 
 /* -------- PROJECTION ON CAMERA ---------- */
 /* to_camera maps a world point p into the camera space. Its axes,
@@ -148,6 +181,7 @@ to_camera :: proc(c: ^Camera, p: [3]f32) -> [3]f32 {
 /* to_screen maps a point q in camera space to a Vertex.
  * - screen is the position on the image in pixels
  * - z is the distance along the viewing axis
+ * - p is the same point in the world, just carried along
  *
  * Side view of the camera (the same holds for x, seen from above):
  *
@@ -166,14 +200,14 @@ to_camera :: proc(c: ^Camera, p: [3]f32) -> [3]f32 {
  *
  * So the y position on the screen with respect to the center of the image
  * is q.y * f / z, and the same holds for the x axis. */
-to_screen :: proc(c: ^Camera, q: [3]f32) -> Vertex {
+to_screen :: proc(c: ^Camera, q, p: [3]f32) -> Vertex {
 	/* the camera follows the Blender convention and looks along -Z */
 	z := -q.z
 	sx := c.cx + c.f*q.x/z
 	/* we are counting y as growing downward from the top,
 	 * hence the minus sign */
 	sy := c.cy - c.f*q.y/z
-	return {screen = {sx, sy}, z = z}
+	return {screen = {sx, sy}, z = z, world = p}
 }
 
 /* ------------------ CLIP --------------- */
@@ -197,23 +231,27 @@ to_screen :: proc(c: ^Camera, q: [3]f32) -> Vertex {
  *   that we can split in two triangles.
  *
  * clip takes as an argument the three vertices of the triangle,
- * in camera space,
+ * in camera space (q) and in the world (p)
  * and returns the output out and the number of vertices n,
  * the latter being either 0, 3 or 4. */
-clip :: proc(q: [3][3]f32) -> (out: [4][3]f32, n: int) {
+clip :: proc(q, p: [3][3]f32) -> (out_q, out_p: [4][3]f32, n: int) {
 	for i in 0..<3 {
 		a := q[i]
 		b := q[(i+1) % 3]
+		pa := p[i]
+		pb := p[(i+1) % 3]
 		da := -a.z - NEAR
 		db := -b.z - NEAR
 
 		if da >= 0 {
-			out[n] = a
+			out_q[n] = a
+			out_p[n] = pa
 			n += 1
 		}
 		if (da >= 0) != (db >= 0) {
 			s := da / (da - db)
-			out[n] = a + s*(b - a)
+			out_q[n] = a + s*(b - a)
+			out_p[n] = pa + s*(pb - pa)
 			n += 1
 		}
 	}
@@ -229,6 +267,10 @@ main :: proc() {
 
 	depth := make([]f32, WIDTH * HEIGHT)
 	defer delete(depth)
+
+	position := make([]f32, WIDTH * HEIGHT * 3)
+	defer delete(position)
+
 	for i in 0..<len(depth) do depth[i] = math.INF_F32
 
 	/* background color, let's just use a dark gray */
@@ -250,11 +292,6 @@ main :: proc() {
 		cx = WIDTH/2, cy = HEIGHT/2,
 	}
 
-	/* colors */
-	red   := [3]f32{0.8, 0.2, 0.2}
-	blue  := [3]f32{0.2, 0.4, 0.9}
-	green := [3]f32{0.3, 0.6, 0.3}
-
 	/* floor, starting from behind the camera */
 	floor := [4][3]f32{{-4, -8, 0}, {4, -8, 0}, {4, 12, 0}, {-4, 12, 0}}
 	tris := [2][3]int{{0, 1, 2}, {0, 2, 3}}
@@ -265,13 +302,17 @@ main :: proc() {
 			to_camera(&cam, floor[t[1]]),
 			to_camera(&cam, floor[t[2]]),
 		}
-		out, n := clip(q)
+		p := [3][3]f32{floor[t[0]], floor[t[1]], floor[t[2]]}
+		out_q, out_p, n := clip(q, p)
 		for k in 1..<n-1 {
-			draw_triangle(img, WIDTH, HEIGHT, to_screen(&cam, out[0]),
-				to_screen(&cam, out[k]), to_screen(&cam, out[k+1]), green, depth)
+			rasterize_triangle(position, WIDTH, HEIGHT,
+				to_screen(&cam, out_q[0], out_p[0]),
+				to_screen(&cam, out_q[k], out_p[k]),
+				to_screen(&cam, out_q[k+1], out_p[k+1]),
+				depth)
 		}
 	}
-
+	shade_checker(img, position, depth)
 	if !write_ppm("floor.ppm", img, WIDTH, HEIGHT) do os.exit(1)
 }
 
