@@ -27,10 +27,11 @@ import "core:math/linalg"
 import "core:path/filepath"
 
 /* ---------- GLOBAL CONSTANTS ------------ */
-NEAR         :: 0.03  // minimum distance from the camera
-MATCH_BASE   :: 0.01  // meters (see find_in_probe)
-MATCH_PIXELS :: 1.28  // probe pixels (see find_in_probe)
-EXPOSURE     :: 0.95  // stops (+1 doubles the light), from Blender's Color Management
+NEAR          :: 0.03  // minimum distance from the camera
+MATCH_BASE    :: 0.01  // meters (see find_in_probe)
+MATCH_PIXELS  :: 1.0   // probe pixels (see find_in_probe)
+MATCH_MIN_COS :: 0.2   // cos of the steepest angle we trust (see find_in_probe)
+EXPOSURE      :: 0.95  // stops (+1 doubles the light), from Blender's Color Management
 
 /* -------------- DATA STRUCTURES --------- */
 /* Camera is the data structure where we keep the
@@ -327,7 +328,7 @@ rasterize_triangle :: proc(world, normals: []f32, w, h: int, v0, v1, v2: Vertex,
  * Thus we look at the pixel and its 8 neighbors and keep the closest.
  * In addition to the pixel, find_in_probe returns z, which is how
  * far the point is in front of the probe's camera. */
-find_in_probe :: proc(probe: ^Probe, p: [3]f32) -> (k: int, z: f32, ok: bool) {
+find_in_probe :: proc(probe: ^Probe, p, n: [3]f32) -> (k: int, z: f32, ok: bool) {
 	q := to_camera(&probe.cam, p)
 	z = -q.z
 	if z < NEAR do return
@@ -355,9 +356,13 @@ find_in_probe :: proc(probe: ^Probe, p: [3]f32) -> (k: int, z: f32, ok: bool) {
 	}
 
 	/* a probe pixel covers more surface the farther it is: z / f meters
-	 * at distance z. To account for that, the tolerance grows by
+	 * at distance z, and 1 / cos θ times more when the probe sees the
+	 * surface at an angle θ. To account for that, the tolerance grows by
 	 * MATCH_PIXELS of them. */
-	match := MATCH_BASE + MATCH_PIXELS*z / probe.cam.f
+	eye := [3]f32{probe.cam.m[3], probe.cam.m[7], probe.cam.m[11]}
+	cos_theta := max(abs(linalg.dot(n, linalg.normalize(eye-p))), MATCH_MIN_COS)
+
+	match := MATCH_BASE + MATCH_PIXELS*z / (probe.cam.f * cos_theta)
 	if best > match*match do return
 
 	ok = true
@@ -378,18 +383,19 @@ find_in_probe :: proc(probe: ^Probe, p: [3]f32) -> (k: int, z: f32, ok: bool) {
  *
  * Pixels no probe saw are colored magenta, so they're easy to spot,
  * and are marked in missing. */
-shade :: proc(img, world, depth: []f32, missing: []bool, probes: []Probe) {
+shade :: proc(img, world, normals, depth: []f32, missing: []bool, probes: []Probe) {
 	for j in 0..<len(depth) {
 		if depth[j] == math.INF_F32 do continue
 
 		p := pixel_at(world, j)
+		n := pixel_at(normals, j)
 
 		/* the closest probe that sees p */
 		best: ^Probe
 		best_k := 0
 		best_z := math.INF_F32
 		for &probe in probes {
-			k, z, ok := find_in_probe(&probe, p)
+			k, z, ok := find_in_probe(&probe, p, n)
 			if ok && z < best_z {
 				best, best_k, best_z = &probe, k, z
 			}
@@ -600,7 +606,7 @@ main :: proc() {
 				depth)
 		}
 	}
-	shade(img, world, depth, missing, probes[:])
+	shade(img, world, normals, depth, missing, probes[:])
 
 	/* how many pixels have geometry, and how many of them no probe saw */
 	n_pixels, n_missing := 0, 0
