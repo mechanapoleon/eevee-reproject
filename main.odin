@@ -1,24 +1,27 @@
-/* step 6.
- * We move from handwritten camera and geometry to reading them from blender. 
+/* step 7.
+ * In this step we are using the light from the probe.
+ *
  * The files we are reading are:
  * - camera.bin: the camera we render from
  * - geometry.bin: the scene as a flat list of triangles
  * - probe_0.bin, a probe: what Blender saw from its camera,
- *   split into render passes. Not used yet. 
+ *   split into render passes. Not used yet.
  *
- * The three files are in the eevee-reproject FOLDER, where FOLDER
- * holds the three files. 
- * The output is still the checkerboard, now on the dining room. */
- 
+ * The three files are in the eevee-reproject FOLDER.
+ * Here the result should match Blender's own render, apart from the edges,
+ * because we are using the same camera as the probe. */
+
 package main
 
 import "core:os"
 import "core:fmt"
 import "core:math"
 import "core:slice"
+import "core:math/linalg"
 
 /* ---------- GLOBAL CONSTANTS ------------ */
 NEAR   :: 0.03 // minimum distance from the camera
+MATCH  :: 0.02 // max distance, in meters, for the probe to have seen the same point
 
 /* -------------- DATA STRUCTURES --------- */
 /* Camera is the data structure where we keep the
@@ -85,10 +88,21 @@ Vertex :: struct {
 
 
 /* ------------ UTILITIES --------------- */
+/* srgb encodes a linear light value for the screen,
+ * with the sRGB curve (straight line near black, then a
+ * power of 1/2.4). This follows Blender's standard
+ * view transform.
+ * x must be between 0 and 1. */
+srgb :: proc(x: f32) -> f32 {
+	if x <= 0.0031308 do return 12.92 * x
+	return 1.055 * math.pow(x, 1/2.4) - 0.055
+}
+
 /* save_ppm saves a float RGB image as a binary PPM (P6). This means:
  * - a small text header;
  * - one byte per channel, rows from the top.
- * Values are clamped between 0 and 1, so that they are within the RGB limit.*/
+ * Values are clamped between 0 and 1, then encoded
+ * with the sRGB curve, to match Blender standard view transform. */
 save_ppm :: proc(path: string, img: []f32, w, h: int) -> bool {
 	header := fmt.aprintf("P6\n%d %d\n255\n", w, h)
 	defer delete(header)
@@ -100,7 +114,7 @@ save_ppm :: proc(path: string, img: []f32, w, h: int) -> bool {
 
 	pixels := out[len(header):]
 	for v, i in img {
-		pixels[i] = u8(clamp(v, 0, 1) * 255 + 0.5)
+		pixels[i] = u8(srgb(clamp(v, 0, 1)) * 255 + 0.5)
 	}
 
 	if err := os.write_entire_file(path, out); err != nil {
@@ -108,6 +122,11 @@ save_ppm :: proc(path: string, img: []f32, w, h: int) -> bool {
 		return false
 	}
 	return true
+}
+
+/* pixel_at returns the pixel k of an RGB plane as a vector */
+pixel_at :: proc(plane: []f32, k: int) -> [3]f32 {
+	return {plane[k*3+0], plane[k*3+1], plane[k*3+2]}
 }
 
 /* parse_camera turns the 84 bytes of a camera into a Camera.
@@ -277,23 +296,42 @@ rasterize_triangle :: proc(world: []f32, w, h: int, v0, v1, v2: Vertex, depth: [
 }
 
 /* ------------ SHADER ------------------- */
-/* shade_checker will color a checkerboard on the floor plane.
- * It uses the pixel world position to color it. */
-shade_checker :: proc(img, world, depth: []f32) {
+/* shade_probe */
+shade_probe :: proc(img, world, depth: []f32, probe: ^Probe) {
+	pl := &probe.planes
+	pos := pl[.Position]
+
 	for j in 0..<len(depth) {
-		/* nothing was drawn here, so we keep the background */
 		if depth[j] == math.INF_F32 do continue
 
-		x := int(math.floor(world[j*3+0]))
-		y := int(math.floor(world[j*3+1]))
+		p := pixel_at(world, j)
 
-		c: f32 = (x + y) % 2 == 0 ? 0.9 : 0.25
-		img[j*3+0] = c
-		img[j*3+1] = c
-		img[j*3+2] = c
+		q := to_camera(&probe.cam, p)
+		if -q.z < NEAR do continue
+
+		v := to_screen(&probe.cam, q, p)
+		x := int(v.screen.x)
+		y := int(v.screen.y)
+		if x < 0 || x >= probe.cam.w || y < 0 || y >= probe.cam.h do continue
+		k := y*probe.cam.w + x
+
+		seen := pixel_at(pos, k)
+		if linalg.length(seen - p) > MATCH do continue
+
+		/* the same sum Blender uses to compose the passes */
+		dl := pixel_at(pl[.Diffuse_Light], k)
+		dc := pixel_at(pl[.Diffuse_Color], k)
+		sl := pixel_at(pl[.Specular_Light], k)
+		sc := pixel_at(pl[.Specular_Color], k)
+		em := pixel_at(pl[.Emission], k)
+		vo := pixel_at(pl[.Volume], k)
+		c := dl*dc + sl*sc + em + vo
+
+		img[j*3+0] = c.x
+		img[j*3+1] = c.y
+		img[j*3+2] = c.z
 	}
 }
-
 
 
 /* -------- PROJECTION ON CAMERA ---------- */
@@ -432,8 +470,6 @@ main :: proc() {
 	if !ok_probe do os.exit(1)
 	defer delete(probe.data)
 
-	fmt.println("probe:", probe.cam.w, "x", probe.cam.h)
-
 	w, h := cam.w, cam.h
 
 	img := make([]f32, w * h * 3)
@@ -465,7 +501,7 @@ main :: proc() {
 				depth)
 		}
 	}
-	shade_checker(img, world, depth)
+	shade_probe(img, world, depth, &probe)
 	if !save_ppm("dining_room.ppm", img, w, h) do os.exit(1)
 }
 
