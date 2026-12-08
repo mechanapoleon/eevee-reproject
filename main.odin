@@ -1,10 +1,16 @@
-/* step 11.
- * Step 10 added the first version of the README.md
+/* step 12.
+ * In this step, we change the tolerance factor that decides if a pixel
+ * is seen or not seen by the probe, by making it dependent on the geometry.
  *
- * This steps adds a first visible measure of how many pixels are missing
- * in the image, by counting them and coloring them magenta so that they
- * are easy to spot.
+ * A probe pixel covers z / f meters at a distance z, and 1 / cos(theta) times
+ * more when the probe sees the surface at an angle theta.
+ * So we set the tolerance at one probe pixel, measured on the surface:
  *
+ *   tolerance = MATCH_BASE + MATCH_PIXELS * z / (f * cos(theta))
+ *
+ * In order to do this, we keep the normal of every pixel. The point we look for can
+ * be at most sqrt(0.5) pixels away from the nearest pixel center, so MATCH_PIXELS = 1
+ * leaves some margin.
  *
  * The files we are reading are:
  * - camera.bin: the camera we render from
