@@ -215,6 +215,94 @@ def write_reference(path, scene, camera, look=False):
 	render(scene, camera, path, look=look)
 
 
+def write_view(path, scene, look=True, size=65, lo=-12.0, hi=6.0):
+	"""view.bin: how Blender turns the scene's light into pixels, as a 3D
+	table (a LUT) that main.odin reads:
+
+	  "ERPV"
+	  size        u32   grid points along each axis
+	  lo, hi      2 f32 the range of the grid, in stops (log2 of the light)
+	  colors      size^3 * 3 f32, display values in 0..1, red fastest:
+	              (b*size + g)*size + r
+
+	Every step from light to pixel works on one pixel at a time: the look
+	in the compositor (if look), the exposure, the view transform. So the
+	whole chain is a function of the color alone, and a table of it is
+	enough. The grid is in stops because light has no maximum: a linear
+	grid would spend its points on the lamps and leave none to the shadows.
+
+	We ask Blender itself: a small scene with the same color settings and
+	compositor renders an image holding every color of the grid. """
+	x = 2.0 ** np.linspace(lo, hi, size)
+	b, g, r = np.meshgrid(x, x, x, indexing="ij")
+	grid = np.stack([r, g, b, np.ones_like(r)], axis=-1).reshape(-1, 4)
+	w, h = size * size, size
+
+	img = bpy.data.images.new("erp_grid", w, h, float_buffer=True, alpha=False)
+	img.pixels.foreach_set(grid.astype(np.float32).ravel())
+
+	# The compositor of the scene, with the grid in place of the render. A
+	# scene with no look gets the plainest tree: grid to output.
+	src = scene.compositing_node_group
+	if look and src is not None:
+		tree = src.copy()
+		for node in [n for n in tree.nodes if n.type == "R_LAYERS"]:
+			for link in node.outputs["Image"].links:
+				tree.links.new(tree.nodes.new("CompositorNodeImage").outputs[0], link.to_socket)
+			tree.nodes.remove(node)
+	else:
+		tree = bpy.data.node_groups.new("erp_view", "CompositorNodeTree")
+		tree.interface.new_socket("Image", in_out="OUTPUT", socket_type="NodeSocketColor")
+		out = tree.nodes.new("NodeGroupOutput")
+		tree.links.new(tree.nodes.new("CompositorNodeImage").outputs[0], out.inputs[0])
+	for node in tree.nodes:
+		if node.type == "IMAGE":
+			node.image = img
+
+	# Blender wants a camera to render, even if the compositor ignores it
+	tmp = bpy.data.scenes.new("erp_view")
+	cam = bpy.data.objects.new("erp_view", bpy.data.cameras.new("erp_view"))
+	tmp.collection.objects.link(cam)
+	tmp.camera = cam
+	tmp.render.engine = "BLENDER_WORKBENCH"
+	tmp.render.resolution_x, tmp.render.resolution_y = w, h
+	tmp.render.resolution_percentage = 100
+	tmp.compositing_node_group = tree
+	tmp.render.use_compositing = True
+	tmp.display_settings.display_device = scene.display_settings.display_device
+	v, sv = tmp.view_settings, scene.view_settings
+	v.view_transform, v.look = sv.view_transform, sv.look
+	v.exposure, v.gamma = sv.exposure, sv.gamma
+	v.use_curve_mapping = False
+	if sv.use_curve_mapping:
+		sys.exit("view.bin: the scene's view curve is not supported")
+
+	png = path + ".png"
+	im = tmp.render.image_settings
+	im.file_format, im.color_mode, im.color_depth = "PNG", "RGB", "16"
+	tmp.render.filepath = png
+	try:
+		with bpy.context.temp_override(scene=tmp):
+			bpy.ops.render.render(write_still=True, scene=tmp.name)
+		out = bpy.data.images.load(png)
+		out.colorspace_settings.name = "Non-Color"
+		px = np.empty(w * h * 4, np.float32)
+		out.pixels.foreach_get(px)
+		bpy.data.images.remove(out)
+	finally:
+		bpy.data.scenes.remove(tmp)
+		bpy.data.objects.remove(cam)
+		bpy.data.node_groups.remove(tree)
+		bpy.data.images.remove(img)
+		if os.path.exists(png):
+			os.remove(png)
+
+	colors = px.reshape(-1, 4)[:, :3]
+	with open(path, "wb") as f:
+		f.write(b"ERPV" + struct.pack("<Iff", size, lo, hi))
+		f.write(colors.astype("<f4").tobytes())
+
+
 if __name__ == "__main__":
 	usage = "usage: blender -b FILE.blend --python blender_export.py -- SCENE OUT_FOLDER"
 	if "--" not in sys.argv:
@@ -242,8 +330,9 @@ if __name__ == "__main__":
 	os.makedirs(folder, exist_ok=True)
 	write_camera(os.path.join(folder, "camera.bin"), scene, scene.camera)
 	write_geometry(os.path.join(folder, "geometry.bin"), scene)
+	write_view(os.path.join(folder, "view.bin"), scene)
 	for k, probe in enumerate(probes):
 		write_probe(os.path.join(folder, f"probe_{k}.bin"), scene, probe)
 	write_reference(os.path.join(folder, "eevee.png"), scene, scene.camera)
 	write_reference(os.path.join(folder, "eevee_final.png"), scene, scene.camera, look=True)
-	print(f"{folder}: camera, geometry, {len(probes)} probes, 2 references")
+	print(f"{folder}: camera, geometry, view, {len(probes)} probes, 2 references")
