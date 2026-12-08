@@ -1,5 +1,15 @@
-/* step 7.
- * In this step we are using the light from the probe.
+/* step 8.
+ * In this step we render from a camera different from the probe's.
+ *
+ * Doing it with the step 7 code showed two issues:
+ * - A: the floor came out striped, because a probe pixel covers more
+ *      surface the farther it is, and a fixed tolerance rejected it
+ * - B: points on the edges of objects were rejected, because there the
+ *      probe pixel holds a position averaged with the background
+ *
+ * To fix A, the tolerance now grows with the distance, and to fix B,
+ * we now also look at its 8 neighbors and keep the one whose position
+ * is closest to p.
  *
  * The files we are reading are:
  * - camera.bin: the camera we render from
@@ -8,8 +18,8 @@
  *   split into render passes.
  *
  * The three files are in the eevee-reproject FOLDER.
- * Here the result should match Blender's own render, apart from the edges,
- * because we are using the same camera as the probe. */
+ * data/dining_room uses the probe's camera, data/dining_room_mid
+ * a camera 2.6 meters away. */
 
 package main
 
@@ -297,14 +307,56 @@ rasterize_triangle :: proc(world: []f32, w, h: int, v0, v1, v2: Vertex, depth: [
 }
 
 /* ------------ SHADER ------------------- */
+/* find_in_probe tells which probe pixel saw the world point p.
+ *
+ * We project p into the probe's camera, getting a pixel.
+ * Since the probe may have seen an object between its camera and p,
+ * we compare p with the position the probe recorded there, and use the
+ * pixel only if they are within a distance "match".
+ *
+ * Since Blender averages the position on the edges of objects with what is
+ * behind, the right pixel may not match while a neighbor does.
+ * Thus we look at the pixel and its 8 neighbors and keep the closest. */
+find_in_probe :: proc(probe: ^Probe, p: [3]f32) -> (k: int, ok: bool) {
+	q := to_camera(&probe.cam, p)
+	z := -q.z
+	if z < NEAR do return
+
+	v := to_screen(&probe.cam, q, p)
+	x := int(math.floor(v.screen.x))
+	y := int(math.floor(v.screen.y))
+
+	/* the pixel and its 8 neighbors, cut to the image */
+	x0, x1 := max(x-1, 0), min(x+1, probe.cam.w-1)
+	y0, y1 := max(y-1, 0), min(y+1, probe.cam.h-1)
+
+	/* keep the neighbor whose position is closest to p */
+	pos := probe.planes[.Position]
+	best := math.INF_F32
+	for ny in y0..=y1 {
+		for nx in x0..=x1 {
+			nk := ny*probe.cam.w + nx
+			d := linalg.length2(pixel_at(pos, nk) - p)
+			if d < best {
+				best = d
+				k = nk
+			}
+		}
+	}
+
+	/* a probe pixel covers more surface the farther it is */
+	match := MATCH_BASE + MATCH_SLOPE*z
+	if best > match*match do return
+
+	ok = true
+	return
+}
+
 /* shade_probe decides the color of each pixel.
  * In order to do that, we take the data computed in Blender from the probe.
  *
- * For every pixel, we take its world point p and project it
- * into the probe's camera, getting the pixel k.
- * Since the probe may have seen an object between the camera and p,
- * we compare p with the position the probe recorded in k, and use the
- * pixel only if they are within a distance "match".
+ * For every pixel, we take its world point p and look for it in the probe
+ * using find_in_probe.
  *
  * To compute the color itself, we compose the data the same way as Blender:
  *
@@ -314,27 +366,13 @@ rasterize_triangle :: proc(world: []f32, w, h: int, v0, v1, v2: Vertex, depth: [
  * Pixels the probe did not see keep the background color. */
 shade_probe :: proc(img, world, depth: []f32, probe: ^Probe) {
 	pl := &probe.planes
-	pos := pl[.Position]
 
 	for j in 0..<len(depth) {
 		if depth[j] == math.INF_F32 do continue
 
 		p := pixel_at(world, j)
-
-		q := to_camera(&probe.cam, p)
-		z := -q.z
-		if z < NEAR do continue
-
-		v := to_screen(&probe.cam, q, p)
-		x := int(v.screen.x)
-		y := int(v.screen.y)
-		if x < 0 || x >= probe.cam.w || y < 0 || y >= probe.cam.h do continue
-		k := y*probe.cam.w + x
-
-		seen := pixel_at(pos, k)
-		/* a probe pixel covers more surface the further it is */
-		match := MATCH_BASE + MATCH_SLOPE * z
-		if linalg.length(seen - p) > match do continue
+		k, ok := find_in_probe(probe, p)
+		if !ok do continue
 
 		/* the same sum Blender uses to compose the passes */
 		dl := pixel_at(pl[.Diffuse_Light], k)
@@ -350,7 +388,6 @@ shade_probe :: proc(img, world, depth: []f32, probe: ^Probe) {
 		img[j*3+2] = c.z
 	}
 }
-
 
 /* -------- PROJECTION ON CAMERA ---------- */
 /* to_camera maps a world point p into the camera space. Its axes,
