@@ -268,12 +268,15 @@ load_probe :: proc(path: string) -> (probe: Probe, ok: bool) {
  * and computes the barycentric weights of each pixel it covers.
  * If the triangle is the nearest thing so far in that pixel,
  * it writes the distance in depth and the position in the world,
- * both interpolated */
-rasterize_triangle :: proc(world: []f32, w, h: int, v0, v1, v2: Vertex, depth: []f32) {
+ * both interpolated, and the normal of the triangle. */
+rasterize_triangle :: proc(world, normals: []f32, w, h: int, v0, v1, v2: Vertex, depth: []f32) {
 
 	s0, s1, s2 := v0.screen, v1.screen, v2.screen
 	area := (s1.x - s0.x) * (s2.y - s0.y) - (s2.x - s0.x) * (s1.y - s0.y)
 	if area == 0 do return
+
+	/* compute the normal of the triangle */
+	n := linalg.normalize(linalg.cross(v1.world - v0.world, v2.world - v0.world))
 
 	/* bounding box */
 	min_x := max(int(min(s0.x, s1.x, s2.x)), 0)
@@ -302,6 +305,9 @@ rasterize_triangle :: proc(world: []f32, w, h: int, v0, v1, v2: Vertex, depth: [
 				world[i+0] = p.x
 				world[i+1] = p.y
 				world[i+2] = p.z
+				normals[i+0] = n.x
+				normals[i+1] = n.y
+				normals[i+2] = n.z
 				depth[j] = z
 			}
 		}
@@ -571,6 +577,9 @@ main :: proc() {
 	missing := make([]bool, w * h)
 	defer delete(missing)
 
+	normals := make([]f32, w * h * 3)
+	defer delete(normals)
+
 	for i in 0..<len(depth) do depth[i] = math.INF_F32
 
 	/* background color, let's just use a dark gray */
@@ -584,7 +593,7 @@ main :: proc() {
 		}
 		out_q, out_p, n := clip(q, t)
 		for k in 1..<n-1 {
-			rasterize_triangle(world, w, h,
+			rasterize_triangle(world, normals, w, h,
 				to_screen(&cam, out_q[0], out_p[0]),
 				to_screen(&cam, out_q[k], out_p[k]),
 				to_screen(&cam, out_q[k+1], out_p[k+1]),
