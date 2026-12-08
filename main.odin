@@ -33,6 +33,7 @@ import "core:math/linalg"
 NEAR        :: 0.03  // minimum distance from the camera
 MATCH_BASE  :: 0.01  // meters (see shade_probe)
 MATCH_SLOPE :: 0.004 // meters per meter of distance (see shade_probe)
+EXPOSURE    :: 0.95  // stops (+1 doubles the light), from Blender's Color Management
 
 /* -------------- DATA STRUCTURES --------- */
 /* Camera is the data structure where we keep the
@@ -112,8 +113,11 @@ srgb :: proc(x: f32) -> f32 {
 /* save_ppm saves a float RGB image as a binary PPM (P6). This means:
  * - a small text header;
  * - one byte per channel, rows from the top.
- * Values are clamped between 0 and 1, then encoded
- * with the sRGB curve, to match Blender standard view transform. */
+ *
+ * We follow Blender's Standard view transform, performing these
+ * operations in order:
+ *
+ *  linear light --> x 2^EXPOSURE --> clamp 0..1 --> sRGB --> byte */
 save_ppm :: proc(path: string, img: []f32, w, h: int) -> bool {
 	header := fmt.aprintf("P6\n%d %d\n255\n", w, h)
 	defer delete(header)
@@ -123,9 +127,10 @@ save_ppm :: proc(path: string, img: []f32, w, h: int) -> bool {
 
 	copy(out, header)
 
+	scale := math.pow(f32(2), EXPOSURE)
 	pixels := out[len(header):]
 	for v, i in img {
-		pixels[i] = u8(srgb(clamp(v, 0, 1)) * 255 + 0.5)
+		pixels[i] = u8(srgb(clamp(v*scale, 0, 1)) * 255 + 0.5)
 	}
 
 	if err := os.write_entire_file(path, out); err != nil {
