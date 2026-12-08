@@ -369,7 +369,8 @@ find_in_probe :: proc(probe: ^Probe, p: [3]f32) -> (k: int, z: f32, ok: bool) {
  *   diffuse light * diffuse color + specular light * specular color +
  *   emission + volume
  *
- * Pixels no probe saw keep the background color and are marked in missing. */
+ * Pixels no probe saw are colored magenta, so they're easy to spot,
+ * and are marked in missing. */
 shade :: proc(img, world, depth: []f32, missing: []bool, probes: []Probe) {
 	for j in 0..<len(depth) {
 		if depth[j] == math.INF_F32 do continue
@@ -388,6 +389,8 @@ shade :: proc(img, world, depth: []f32, missing: []bool, probes: []Probe) {
 		}
 		if best == nil {
 			missing[j] = true
+			/* color missing pixels magenta so they are easy to spot */
+			img[j*3+0], img[j*3+1], img[j*3+2] = 1, 0, 1
 			continue
 		}
 		pl := &best.planes
