@@ -321,10 +321,12 @@ rasterize_triangle :: proc(world: []f32, w, h: int, v0, v1, v2: Vertex, depth: [
  *
  * Since Blender averages the position on the edges of objects with what is
  * behind, the right pixel may not match while a neighbor does.
- * Thus we look at the pixel and its 8 neighbors and keep the closest. */
-find_in_probe :: proc(probe: ^Probe, p: [3]f32) -> (k: int, ok: bool) {
+ * Thus we look at the pixel and its 8 neighbors and keep the closest.
+ * In addition to the pixel, find_in_probe returns z, which is how
+ * far the point is in front of the probe's camera. */
+find_in_probe :: proc(probe: ^Probe, p: [3]f32) -> (k: int, z: f32, ok: bool) {
 	q := to_camera(&probe.cam, p)
-	z := -q.z
+	z = -q.z
 	if z < NEAR do return
 
 	v := to_screen(&probe.cam, q, p)
@@ -358,34 +360,44 @@ find_in_probe :: proc(probe: ^Probe, p: [3]f32) -> (k: int, ok: bool) {
 }
 
 /* shade_probe decides the color of each pixel.
- * In order to do that, we take the data computed in Blender from the probe.
+ * In order to do that, we take the data computed in Blender from the probes.
  *
- * For every pixel, we take its world point p and look for it in the probe
- * using find_in_probe.
+ * For every pixel, we take its world point p and look for it in every probe
+ * using find_in_probe. Among the probes that see p, the one that is the
+ * closest (z is the smallest) wins.
  *
  * To compute the color itself, we compose the data the same way as Blender:
  *
  *   diffuse light * diffuse color + specular light * specular color +
  *   emission + volume
  *
- * Pixels the probe did not see keep the background color. */
-shade_probe :: proc(img, world, depth: []f32, probe: ^Probe) {
-	pl := &probe.planes
-
+ * Pixels no probe saw keep the background color. */
+shade_probe :: proc(img, world, depth: []f32, probes: []Probe) {
 	for j in 0..<len(depth) {
 		if depth[j] == math.INF_F32 do continue
 
 		p := pixel_at(world, j)
-		k, ok := find_in_probe(probe, p)
-		if !ok do continue
+
+		/* the closest probe that sees p */
+		best: ^Probe
+		best_k := 0
+		best_z := math.INF_F32
+		for &probe in probes {
+			k, z, ok := find_in_probe(&probe, p)
+			if ok && z < best_z {
+				best, best_k, best_z = &probe, k, z
+			}
+		}
+		if best == nil do continue
+		pl := &best.planes
 
 		/* the same sum Blender uses to compose the passes */
-		dl := pixel_at(pl[.Diffuse_Light], k)
-		dc := pixel_at(pl[.Diffuse_Color], k)
-		sl := pixel_at(pl[.Specular_Light], k)
-		sc := pixel_at(pl[.Specular_Color], k)
-		em := pixel_at(pl[.Emission], k)
-		vo := pixel_at(pl[.Volume], k)
+		dl := pixel_at(pl[.Diffuse_Light], best_k)
+		dc := pixel_at(pl[.Diffuse_Color], best_k)
+		sl := pixel_at(pl[.Specular_Light], best_k)
+		sc := pixel_at(pl[.Specular_Color], best_k)
+		em := pixel_at(pl[.Emission], best_k)
+		vo := pixel_at(pl[.Volume], best_k)
 		c := dl*dc + sl*sc + em + vo
 
 		img[j*3+0] = c.x
@@ -571,7 +583,7 @@ main :: proc() {
 				depth)
 		}
 	}
-	shade_probe(img, world, depth, &probes[0])
+	shade_probe(img, world, depth, probes[:])
 	if !save_ppm("dining_room.ppm", img, w, h) do os.exit(1)
 }
 
