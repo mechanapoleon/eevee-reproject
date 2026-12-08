@@ -1,9 +1,9 @@
 /* step 11.
- * Step 10 added the first version of the README.MD
- * 
+ * Step 10 added the first version of the README.md
+ *
  * This steps adds a first visible measure of how many pixels are missing
  * in the image, by counting them and coloring them magenta so that they
- * are easy to spot. 
+ * are easy to spot.
  *
  *
  * The files we are reading are:
@@ -27,10 +27,10 @@ import "core:math/linalg"
 import "core:path/filepath"
 
 /* ---------- GLOBAL CONSTANTS ------------ */
-NEAR        :: 0.03  // minimum distance from the camera
-MATCH_BASE  :: 0.01  // meters (see find_in_probe)
-MATCH_SLOPE :: 0.004 // meters per meter of distance (see find_in_probe)
-EXPOSURE    :: 0.95  // stops (+1 doubles the light), from Blender's Color Management
+NEAR         :: 0.03  // minimum distance from the camera
+MATCH_BASE   :: 0.01  // meters (see find_in_probe)
+MATCH_PIXELS :: 1.28  // probe pixels (see find_in_probe)
+EXPOSURE     :: 0.95  // stops (+1 doubles the light), from Blender's Color Management
 
 /* -------------- DATA STRUCTURES --------- */
 /* Camera is the data structure where we keep the
@@ -348,8 +348,10 @@ find_in_probe :: proc(probe: ^Probe, p: [3]f32) -> (k: int, z: f32, ok: bool) {
 		}
 	}
 
-	/* a probe pixel covers more surface the farther it is */
-	match := MATCH_BASE + MATCH_SLOPE*z
+	/* a probe pixel covers more surface the farther it is: z / f meters
+	 * at distance z. To account for that, the tolerance grows by
+	 * MATCH_PIXELS of them. */
+	match := MATCH_BASE + MATCH_PIXELS*z / probe.cam.f
 	if best > match*match do return
 
 	ok = true
