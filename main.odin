@@ -5,7 +5,7 @@
  * - camera.bin: the camera we render from
  * - geometry.bin: the scene as a flat list of triangles
  * - probe_0.bin, a probe: what Blender saw from its camera,
- *   split into render passes. Not used yet.
+ *   split into render passes.
  *
  * The three files are in the eevee-reproject FOLDER.
  * Here the result should match Blender's own render, apart from the edges,
@@ -296,7 +296,21 @@ rasterize_triangle :: proc(world: []f32, w, h: int, v0, v1, v2: Vertex, depth: [
 }
 
 /* ------------ SHADER ------------------- */
-/* shade_probe */
+/* shade_probe decides the color of each pixel.
+ * In order to do that, we take the data computed in Blender from the probe.
+ *
+ * For every pixel, we take its world point p and project it
+ * into the probe's camera, getting the pixel k.
+ * Since the probe may have seen an object between the camera and p,
+ * we compare p with the position the probe recorded in k, and use the
+ * pixel only if they are within MATCH.
+ *
+ * To compute the color itself, we compose the data the same way as Blender:
+ *
+ *   diffuse light * diffuse color + specular light * specular color +
+ *   emission + volume
+ *
+ * Pixels the probe did not see keep the background color. */
 shade_probe :: proc(img, world, depth: []f32, probe: ^Probe) {
 	pl := &probe.planes
 	pos := pl[.Position]
