@@ -31,8 +31,8 @@ import "core:math/linalg"
 
 /* ---------- GLOBAL CONSTANTS ------------ */
 NEAR        :: 0.03  // minimum distance from the camera
-MATCH_BASE  :: 0.01  // meters (see shade_probe)
-MATCH_SLOPE :: 0.004 // meters per meter of distance (see shade_probe)
+MATCH_BASE  :: 0.01  // meters (see find_in_probe)
+MATCH_SLOPE :: 0.004 // meters per meter of distance (see find_in_probe)
 EXPOSURE    :: 0.95  // stops (+1 doubles the light), from Blender's Color Management
 
 /* -------------- DATA STRUCTURES --------- */
@@ -359,7 +359,7 @@ find_in_probe :: proc(probe: ^Probe, p: [3]f32) -> (k: int, z: f32, ok: bool) {
 	return
 }
 
-/* shade_probe decides the color of each pixel.
+/* shade decides the color of each pixel.
  * In order to do that, we take the data computed in Blender from the probes.
  *
  * For every pixel, we take its world point p and look for it in every probe
@@ -372,7 +372,7 @@ find_in_probe :: proc(probe: ^Probe, p: [3]f32) -> (k: int, z: f32, ok: bool) {
  *   emission + volume
  *
  * Pixels no probe saw keep the background color. */
-shade_probe :: proc(img, world, depth: []f32, probes: []Probe) {
+shade :: proc(img, world, depth: []f32, probes: []Probe) {
 	for j in 0..<len(depth) {
 		if depth[j] == math.INF_F32 do continue
 
@@ -583,7 +583,7 @@ main :: proc() {
 				depth)
 		}
 	}
-	shade_probe(img, world, depth, probes[:])
+	shade(img, world, depth, probes[:])
 	if !save_ppm("dining_room.ppm", img, w, h) do os.exit(1)
 }
 
