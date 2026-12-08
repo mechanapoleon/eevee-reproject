@@ -2,3 +2,4 @@
 eevee-reproject
 data/
 *.swp
+__pycache__/
