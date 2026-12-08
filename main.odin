@@ -1,25 +1,21 @@
-/* step 8.
- * In this step we render from a camera different from the probe's.
+/* step 9.
+ * In this step we render from multiple probes, instead of just one.
  *
- * Doing it with the step 7 code showed two issues:
- * - A: the floor came out striped, because a probe pixel covers more
- *      surface the farther it is, and a fixed tolerance rejected it
- * - B: points on the edges of objects were rejected, because there the
- *      probe pixel holds a position averaged with the background
+ * This will help us render things that a single probe could not see
+ * since something was obstructing its view or was outside the camera.
  *
- * To fix A, the tolerance now grows with the distance, and to fix B,
- * we now also look at its 8 neighbors and keep the one whose position
- * is closest to p.
+ * The simple algorithm is that we use the color of the probe that is
+ * the nearest to the point.
  *
  * The files we are reading are:
  * - camera.bin: the camera we render from
  * - geometry.bin: the scene as a flat list of triangles
- * - probe_0.bin, a probe: what Blender saw from its camera,
- *   split into render passes.
+ * - probe_0.bin, probe_1.bin, ...: the probes, what Blender saw from each
+ *   camera, split into render passes. We read them until the first one is
+ *   missing.
  *
- * The three files are in the eevee-reproject FOLDER.
- * data/dining_room uses the probe's camera, data/dining_room_mid
- * a camera 2.6 meters away. */
+ * The files are in the eevee-reproject FOLDER.
+ * data/piano_room has ten probes, seen from a camera along a slide. */
 
 package main
 
@@ -27,7 +23,9 @@ import "core:os"
 import "core:fmt"
 import "core:math"
 import "core:slice"
+import "core:strings"
 import "core:math/linalg"
+import "core:path/filepath"
 
 /* ---------- GLOBAL CONSTANTS ------------ */
 NEAR        :: 0.03  // minimum distance from the camera
@@ -529,7 +527,7 @@ main :: proc() {
 		fmt.eprintln("usage: eevee-reproject FOLDER")
 		os.exit(1)
 	}
-	dir := os.args[1]
+	dir := strings.trim_right(os.args[1], "/")
 
 	cam, ok_camera := load_camera(fmt.tprintf("%s/camera.bin", dir))
 	if !ok_camera do os.exit(1)
@@ -584,6 +582,6 @@ main :: proc() {
 		}
 	}
 	shade(img, world, depth, probes[:])
-	if !save_ppm("dining_room.ppm", img, w, h) do os.exit(1)
+	if !save_ppm(fmt.tprintf("%s.ppm", filepath.base(dir)), img, w, h) do os.exit(1)
 }
 
