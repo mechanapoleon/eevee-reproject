@@ -20,8 +20,9 @@ import "core:slice"
 import "core:math/linalg"
 
 /* ---------- GLOBAL CONSTANTS ------------ */
-NEAR   :: 0.03 // minimum distance from the camera
-MATCH  :: 0.02 // max distance, in meters, for the probe to have seen the same point
+NEAR        :: 0.03  // minimum distance from the camera
+MATCH_BASE  :: 0.01  // meters (see shade_probe)
+MATCH_SLOPE :: 0.004 // meters per meter of distance (see shade_probe)
 
 /* -------------- DATA STRUCTURES --------- */
 /* Camera is the data structure where we keep the
@@ -303,7 +304,7 @@ rasterize_triangle :: proc(world: []f32, w, h: int, v0, v1, v2: Vertex, depth: [
  * into the probe's camera, getting the pixel k.
  * Since the probe may have seen an object between the camera and p,
  * we compare p with the position the probe recorded in k, and use the
- * pixel only if they are within MATCH.
+ * pixel only if they are within a distance "match".
  *
  * To compute the color itself, we compose the data the same way as Blender:
  *
@@ -321,7 +322,8 @@ shade_probe :: proc(img, world, depth: []f32, probe: ^Probe) {
 		p := pixel_at(world, j)
 
 		q := to_camera(&probe.cam, p)
-		if -q.z < NEAR do continue
+		z := -q.z
+		if z < NEAR do continue
 
 		v := to_screen(&probe.cam, q, p)
 		x := int(v.screen.x)
@@ -330,7 +332,9 @@ shade_probe :: proc(img, world, depth: []f32, probe: ^Probe) {
 		k := y*probe.cam.w + x
 
 		seen := pixel_at(pos, k)
-		if linalg.length(seen - p) > MATCH do continue
+		/* a probe pixel covers more surface the further it is */
+		match := MATCH_BASE + MATCH_SLOPE * z
+		if linalg.length(seen - p) > match do continue
 
 		/* the same sum Blender uses to compose the passes */
 		dl := pixel_at(pl[.Diffuse_Light], k)
