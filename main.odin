@@ -1,11 +1,10 @@
-/* step 9.
- * In this step we render from multiple probes, instead of just one.
+/* step 11.
+ * Step 10 added the first version of the README.MD
+ * 
+ * This steps adds a first visible measure of how many pixels are missing
+ * in the image, by counting them and coloring them magenta so that they
+ * are easy to spot. 
  *
- * This will help us render things that a single probe could not see
- * since something was obstructing its view or was outside the camera.
- *
- * The simple algorithm is that we use the color of the probe that is
- * the nearest to the point.
  *
  * The files we are reading are:
  * - camera.bin: the camera we render from
