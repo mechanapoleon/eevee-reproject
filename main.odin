@@ -526,9 +526,19 @@ main :: proc() {
 	if !ok_geometry do os.exit(1)
 	defer delete(tris)
 
-	probe, ok_probe := load_probe(fmt.tprintf("%s/probe_0.bin", dir))
-	if !ok_probe do os.exit(1)
-	defer delete(probe.data)
+	/* probe_0, probe_1, ... until the first one missing */
+	probes: [dynamic]Probe
+	defer {
+		for p in probes do delete(p.data)
+		delete(probes)
+	}
+	for k := 0; ; k += 1 {
+		path := fmt.tprintf("%s/probe_%d.bin", dir, k)
+		if !os.exists(path) do break
+		probe, ok := load_probe(path)
+		if !ok do os.exit(1)
+		append(&probes, probe)
+	}
 
 	w, h := cam.w, cam.h
 
@@ -561,7 +571,7 @@ main :: proc() {
 				depth)
 		}
 	}
-	shade_probe(img, world, depth, &probe)
+	shade_probe(img, world, depth, &probes[0])
 	if !save_ppm("dining_room.ppm", img, w, h) do os.exit(1)
 }
 
