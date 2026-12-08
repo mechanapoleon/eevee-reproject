@@ -369,8 +369,8 @@ find_in_probe :: proc(probe: ^Probe, p: [3]f32) -> (k: int, z: f32, ok: bool) {
  *   diffuse light * diffuse color + specular light * specular color +
  *   emission + volume
  *
- * Pixels no probe saw keep the background color. */
-shade :: proc(img, world, depth: []f32, probes: []Probe) {
+ * Pixels no probe saw keep the background color and are marked in missing. */
+shade :: proc(img, world, depth: []f32, missing: []bool, probes: []Probe) {
 	for j in 0..<len(depth) {
 		if depth[j] == math.INF_F32 do continue
 
@@ -386,7 +386,10 @@ shade :: proc(img, world, depth: []f32, probes: []Probe) {
 				best, best_k, best_z = &probe, k, z
 			}
 		}
-		if best == nil do continue
+		if best == nil {
+			missing[j] = true
+			continue
+		}
 		pl := &best.planes
 
 		/* the same sum Blender uses to compose the passes */
@@ -561,6 +564,9 @@ main :: proc() {
 	world := make([]f32, w * h * 3)
 	defer delete(world)
 
+	missing := make([]bool, w * h)
+	defer delete(missing)
+
 	for i in 0..<len(depth) do depth[i] = math.INF_F32
 
 	/* background color, let's just use a dark gray */
@@ -581,7 +587,17 @@ main :: proc() {
 				depth)
 		}
 	}
-	shade(img, world, depth, probes[:])
+	shade(img, world, depth, missing, probes[:])
+
+	/* how many pixels have geometry, and how many of them no probe saw */
+	n_pixels, n_missing := 0, 0
+	for j in 0..<len(depth) {
+		if depth[j] == math.INF_F32 do continue
+		n_pixels += 1
+		if missing[j] do n_missing += 1
+	}
+	fmt.printf("not found: %d of %d pixels (%.1f%%)\n",
+		n_missing, n_pixels, 100 * f32(n_missing) / f32(max(n_pixels, 1)))
 	if !save_ppm(fmt.tprintf("%s.ppm", filepath.base(dir)), img, w, h) do os.exit(1)
 }
 
