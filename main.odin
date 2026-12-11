@@ -1,20 +1,15 @@
-/* step 12.
- * In this step, we change the tolerance factor that decides if a pixel
- * is seen or not seen by the probe, by making it dependent on the geometry.
+/* step 14.
+ * In this step we make the colors match the ones of Blender.
  *
- * A probe pixel covers z / f meters at a distance z, and 1 / cos(theta) times
- * more when the probe sees the surface at an angle theta.
- * So we set the tolerance at one probe pixel, measured on the surface:
- *
- *   tolerance = MATCH_BASE + MATCH_PIXELS * z / (f * cos(theta))
- *
- * In order to do this, we keep the normal of every pixel. The point we look for can
- * be at most sqrt(0.5) pixels away from the nearest pixel center, so MATCH_PIXELS = 1
- * leaves some margin.
+ * Blender adjusts the colors in the compositor, but until now we only
+ * applied the exposure and the sRGB curve, making our images
+ * brighter and flatter than the final ones.
+ * This time, we apply the 3D lookup table (LUT) written by Blender.
  *
  * The files we are reading are:
  * - camera.bin: the camera we render from
  * - geometry.bin: the scene as a flat list of triangles
+ * - view.bin: the table that turns light into colors
  * - probe_0.bin, probe_1.bin, ...: the probes, what Blender saw from each
  *   camera, split into render passes. We read them until the first one is
  *   missing.
@@ -448,7 +443,9 @@ find_in_probe :: proc(probe: ^Probe, p, n: [3]f32) -> (k: int, z: f32, ok: bool)
 	/* a probe pixel covers more surface the farther it is: z / f meters
 	 * at distance z, and 1 / cos θ times more when the probe sees the
 	 * surface at an angle θ. To account for that, the tolerance grows by
-	 * MATCH_PIXELS of them. */
+	 * MATCH_PIXELS of them.
+	 * The point can be at most sqrt(0.5) pixels away from the nearest
+	 * pixel center, so MATCH_PIXELS = 1 leaves some margin. */
 	eye := [3]f32{probe.cam.m[3], probe.cam.m[7], probe.cam.m[11]}
 	cos_theta := max(abs(linalg.dot(n, linalg.normalize(eye-p))), MATCH_MIN_COS)
 
