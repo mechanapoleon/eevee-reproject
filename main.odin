@@ -153,19 +153,37 @@ save_ppm :: proc(path: string, img: []f32, w, h: int, view: ^View) -> bool {
 }
 
 /* view_color returns the color to show on the screen for a given
- * light. The view doens't have all possibile light, so we take the color 
- * of the nearest one it has */
+ * light. The View doesn't have every possible light, so we mix the
+ * colors of the 8 points around it (trilinear interpolation). */
 view_color :: proc(view: ^View, light: [3]f32) -> [3]f32 {
 	last := f32(view.size - 1)
 	p: [3]int
+	f: [3]f32
 	for k in 0..<3 {
 		/* log2(0) is -inf, so we keep the light above zero */
 		stops := math.log2(max(light[k], 1e-30))
 		t := (stops - view.lo) / (view.hi - view.lo) * last
-		p[k] = int(clamp(t, 0, last) + 0.5)
+		t = clamp(t, 0, last)
+		p[k] = min(int(t), view.size - 2)
+		f[k] = t - f32(p[k])
 	}
-	r, g, b := p[0], p[1], p[2]
-	return view.colors[(b*view.size + g)*view.size + r]
+
+	c := view.colors
+	dr, dg, db := 1, view.size, view.size * view.size
+	i := p[0]*dr + p[1]*dg + p[2]*db
+
+	/* mix along red, from 8 colors to 4 */
+	c00 := math.lerp(c[i],       c[i+dr],       f[0])
+	c10 := math.lerp(c[i+dg],    c[i+dg+dr],    f[0])
+	c01 := math.lerp(c[i+db],    c[i+db+dr],    f[0])
+	c11 := math.lerp(c[i+dg+db], c[i+dg+db+dr], f[0])
+
+	/* mix along green, from 4 colors to 2 */
+	c0 := math.lerp(c00, c10, f[1])
+	c1 := math.lerp(c01, c11, f[1])
+
+	/* along blue, from 2 to 1 */
+	return math.lerp(c0, c1, f[2])
 }
 
 /* pixel_at returns the pixel k of an RGB plane as a vector */

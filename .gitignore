@@ -3,3 +3,4 @@ eevee-reproject
 data/
 *.swp
 __pycache__/
+/*.png
