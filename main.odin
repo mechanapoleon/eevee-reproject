@@ -9,7 +9,7 @@
  * The files we are reading are:
  * - camera.bin: the camera we render from
  * - geometry.bin: the scene as a flat list of triangles
- * - view.bin: the table that turns light into colors
+ * - view.bin: the 3D LUT for the color grading
  * - probe_0.bin, probe_1.bin, ...: the probes, what Blender saw from each
  *   camera, split into render passes. We read them until the first one is
  *   missing.

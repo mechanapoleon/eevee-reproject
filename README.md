@@ -16,7 +16,7 @@ Then, for a new camera, the program rasterizes the scene's triangles to know whi
   new camera pixel --> world point p --> probe pixel that saw p --> color
 ```
 
-If more than one probe saw p, the closest wins. If no probe saw it, the pixel stays gray.
+If more than one probe saw p, the closest wins. If no probe saw it, the pixel is magenta.
 
 ## Building and running
 
@@ -37,6 +37,7 @@ A folder holds one scene seen from one camera:
 |---|---|
 | `camera.bin` | the camera we render from |
 | `geometry.bin` | the scene, as a flat list of triangles in world space |
+| `view.bin` | the 3D LUT for the color grading |
 | `probe_0.bin`, `probe_1.bin`, ... | the probes; the program reads them until the first one missing |
 
 All numbers are little endian. Positions are in meters, with Z up, as in Blender.
@@ -61,6 +62,16 @@ The camera looks along -z, with x to the right and y up, as in Blender.
   "ERPG", n (u32), then n triangles of 9 f32 (three xyz vertices)
 ```
 
+**view.bin**
+
+```
+  "ERPV", size (u32), lo and hi (f32), then size^3 colors of 3 f32
+
+  The table is a cube with size points on each side: its axes are the
+  red, green and blue of the light, from 2^lo to 2^hi in logarithmic
+  scale. The color of the point (r, g, b) is at (b*size + g)*size + r.
+```
+
 **probe_K.bin**
 
 ```
@@ -77,10 +88,9 @@ There is no version field: if a format changes, its magic changes.
 ## Current limitations
 
 - **Reflections**: specular light depends on where you look from, and a probe saw the scene from a different point than the camera. This can be improved, but it's the main trade-off we are making.
-- **Points that no probe saw stay gray**: can be fixed by making more probes.
-- **Glass, mirrors and other transparent objects**: they currently show up as gray areas.
+- **Points that no probe saw are magenta**: this can be fixed by making more probes.
+- **Glass, mirrors and other transparent objects**: they currently show up as magenta areas.
 - **Windows show no sky**: pixels with no geometry keep the background color.
-- **The exposure is fixed in the code**: 0.95 stops, and only Blender's Standard view transform is supported.
 - **One frame at a time**: no antialiasing yet.
 
 ## Data and credits
