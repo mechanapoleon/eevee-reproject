@@ -37,7 +37,6 @@ NEAR          :: 0.03  // minimum distance from the camera
 MATCH_BASE    :: 0.01  // meters (see find_in_probe)
 MATCH_PIXELS  :: 1.0   // probe pixels (see find_in_probe)
 MATCH_MIN_COS :: 0.2   // cos of the steepest angle we trust (see find_in_probe)
-EXPOSURE      :: 0.95  // stops (+1 doubles the light), from Blender's Color Management
 
 /* -------------- DATA STRUCTURES --------- */
 /* Camera is the data structure where we keep the
@@ -65,6 +64,23 @@ Probe :: struct {
 	cam:    Camera,
 	data:   []f32,
 	planes: [Plane][]f32,
+}
+
+/* View stores the color that Blender
+ * shows on the screen for a given light.
+ * Blender goes from light to color in several
+ * steps (the compositor, the exposure, the view transform):
+ * we keep a table of the results computed by Blender itself.
+ *
+ * This is a 3D lookup table (LUT). It can be visualized as a
+ * cube, whose three axes are the red, green and blue of the light,
+ * with size points each, from 2^lo to 2^hi in logarithmic scale.
+ * The color of the point (r, g, b) is stored at:
+ *   colors[(b*size + g)*size + r] */
+View :: struct {
+	size:   int,
+	lo, hi: f32,
+	colors: [][3]f32,
 }
 
 /* Plane names the planes of a probe.
@@ -104,25 +120,15 @@ Vertex :: struct {
 
 
 /* ------------ UTILITIES --------------- */
-/* srgb encodes a linear light value for the screen,
- * with the sRGB curve (straight line near black, then a
- * power of 1/2.4). This follows Blender's standard
- * view transform.
- * x must be between 0 and 1. */
-srgb :: proc(x: f32) -> f32 {
-	if x <= 0.0031308 do return 12.92 * x
-	return 1.055 * math.pow(x, 1/2.4) - 0.055
-}
-
 /* save_ppm saves a float RGB image as a binary PPM (P6). This means:
  * - a small text header;
  * - one byte per channel, rows from the top.
  *
- * We follow Blender's Standard view transform, performing these
- * operations in order:
+ * view_color gives the color of each pixel, so the operations
+ * are, in order:
  *
- *  linear light --> x 2^EXPOSURE --> clamp 0..1 --> sRGB --> byte */
-save_ppm :: proc(path: string, img: []f32, w, h: int) -> bool {
+ *  linear light --> view_color --> byte */
+save_ppm :: proc(path: string, img: []f32, w, h: int, view: ^View) -> bool {
 	header := fmt.aprintf("P6\n%d %d\n255\n", w, h)
 	defer delete(header)
 
@@ -131,10 +137,12 @@ save_ppm :: proc(path: string, img: []f32, w, h: int) -> bool {
 
 	copy(out, header)
 
-	scale := math.pow(f32(2), EXPOSURE)
 	pixels := out[len(header):]
-	for v, i in img {
-		pixels[i] = u8(srgb(clamp(v*scale, 0, 1)) * 255 + 0.5)
+	for j in 0..<w*h {
+		c := view_color(view, pixel_at(img, j))
+		for k in 0..<3 {
+			pixels[j*3+k] = u8(c[k] * 255 + 0.5)
+		}
 	}
 
 	if err := os.write_entire_file(path, out); err != nil {
@@ -142,6 +150,22 @@ save_ppm :: proc(path: string, img: []f32, w, h: int) -> bool {
 		return false
 	}
 	return true
+}
+
+/* view_color returns the color to show on the screen for a given
+ * light. The view doens't have all possibile light, so we take the color 
+ * of the nearest one it has */
+view_color :: proc(view: ^View, light: [3]f32) -> [3]f32 {
+	last := f32(view.size - 1)
+	p: [3]int
+	for k in 0..<3 {
+		/* log2(0) is -inf, so we keep the light above zero */
+		stops := math.log2(max(light[k], 1e-30))
+		t := (stops - view.lo) / (view.hi - view.lo) * last
+		p[k] = int(clamp(t, 0, last) + 0.5)
+	}
+	r, g, b := p[0], p[1], p[2]
+	return view.colors[(b*view.size + g)*view.size + r]
 }
 
 /* pixel_at returns the pixel k of an RGB plane as a vector */
@@ -266,6 +290,48 @@ load_probe :: proc(path: string) -> (probe: Probe, ok: bool) {
 		k := int(p)
 		probe.planes[p] = probe.data[k*plane_len : (k+1)*plane_len]
 	}
+	ok = true
+	return
+}
+
+/* load_view loads view.bin, the table of a View.
+ *
+ * The file format, all little endian:
+ *
+ *   offset  size         content
+ *   0       4            "ERPV", Eevee ReProject View
+ *   4       4 (u32)      size
+ *   8       8 (2 f32)    lo, hi
+ *   16      size^3 * 12  the colors, three f32 each
+ *
+ * On success the caller owns view.colors and must delete() it. */
+load_view :: proc(path: string) -> (view: View, ok: bool) {
+	data, err := os.read_entire_file(path, context.allocator)
+	if err != nil {
+		fmt.eprintln("can't read", path, ":", err)
+		return
+	}
+	defer delete(data)
+
+	if len(data) < 16 || string(data[0:4]) != "ERPV" {
+		fmt.eprintln(path, "is not a view file")
+		return
+	}
+
+	size := int(slice.reinterpret([]u32, data[4:8])[0])
+	n := size * size * size
+	if len(data) != 16 + n*12 {
+		fmt.eprintln(path, "is", len(data), "bytes, expected", 16 + n*12)
+		return
+	}
+
+	range := slice.reinterpret([]f32, data[8:16])
+	view.size = size
+	view.lo = range[0]
+	view.hi = range[1]
+
+	view.colors = make([][3]f32, n)
+	copy(view.colors, slice.reinterpret([][3]f32, data[16:]))
 	ok = true
 	return
 }
@@ -561,6 +627,10 @@ main :: proc() {
 	if !ok_geometry do os.exit(1)
 	defer delete(tris)
 
+	view, ok_view := load_view(fmt.tprintf("%s/view.bin", dir))
+	if !ok_view do os.exit(1)
+	defer delete(view.colors)
+
 	/* probe_0, probe_1, ... until the first one missing */
 	probes: [dynamic]Probe
 	defer {
@@ -623,6 +693,6 @@ main :: proc() {
 	}
 	fmt.printf("not found: %d of %d pixels (%.1f%%)\n",
 		n_missing, n_pixels, 100 * f32(n_missing) / f32(max(n_pixels, 1)))
-	if !save_ppm(fmt.tprintf("%s.ppm", filepath.base(dir)), img, w, h) do os.exit(1)
+	if !save_ppm(fmt.tprintf("%s.ppm", filepath.base(dir)), img, w, h, &view) do os.exit(1)
 }
 
